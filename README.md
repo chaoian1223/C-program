@@ -4,7 +4,7 @@
 > 技術棧：**C 語言** × **Win32 API + GDI** × **SQLite3** × **libcurl + cJSON**  
 > 截止日期：**2026 年 12 月 31 日**
 
-- **GitHub 公開專案連結**：`https://github.com/<your-account>/personal-finance-win32`（上傳後請替換）
+- **GitHub 公開專案連結**：https://github.com/chaoian1223/C-program
 - **YouTube Demo 影片連結**：`https://youtu.be/<your-video-id>`（標題格式：`第 X 組_桌面端個人記帳與收支可視化工具`）
 
 ---
@@ -97,7 +97,7 @@ flowchart LR
 
 ```bash
 # 組長先將專案推上 GitHub Public Repo
-git remote add origin https://github.com/<your-account>/personal-finance-win32.git
+git remote add origin https://github.com/chaoian1223/C-program.git
 git push -u origin main
 
 # 三位組員各自建立分支並提交自己的模組 commit
