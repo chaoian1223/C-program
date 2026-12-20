@@ -1,6 +1,7 @@
 #include "finance_lib.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -324,6 +325,9 @@ int is_valid_date_str(const char *date_str) {
     int max_day = 31;
     if (!date_str || strlen(date_str) != 10) return 0;
     if (date_str[4] != '-' || date_str[7] != '-') return 0;
+    for (int i = 0; i < 10; ++i) {
+        if (i != 4 && i != 7 && !isdigit((unsigned char)date_str[i])) return 0;
+    }
     if (sscanf(date_str, "%4d-%2d-%2d", &y, &m, &d) != 3) return 0;
     if (y < 1970 || y > 2100 || m < 1 || m > 12 || d < 1) return 0;
 
@@ -403,8 +407,8 @@ int export_transactions_csv(const char *filepath_utf8, const TransactionList *li
         }
     }
 
-    fclose(fp);
-    return 1;
+    int failed = ferror(fp);
+    return fclose(fp) == 0 && !failed;
 }
 
 static void trim_crlf(char *s) {
@@ -425,6 +429,7 @@ static int split_csv_line(char *line, char *fields[], int max_fields) {
         fields[count++] = p;
         if (*p == '"') {
             char *dst = p;
+            int closed = 0;
             p++; /* skip opening quote */
             fields[count - 1] = dst;
             while (*p) {
@@ -433,6 +438,7 @@ static int split_csv_line(char *line, char *fields[], int max_fields) {
                         *dst++ = '"';
                         p += 2;
                     } else {
+                        closed = 1;
                         p++;
                         break;
                     }
@@ -440,6 +446,7 @@ static int split_csv_line(char *line, char *fields[], int max_fields) {
                     *dst++ = *p++;
                 }
             }
+            if (!closed || (*p && *p != ',')) return -1;
             *dst = '\0';
             if (*p == ',') {
                 p++;
@@ -448,7 +455,10 @@ static int split_csv_line(char *line, char *fields[], int max_fields) {
                 break;
             }
         } else {
-            while (*p && *p != ',') p++;
+            while (*p && *p != ',') {
+                if (*p == '"') return -1;
+                p++;
+            }
             if (*p == ',') {
                 *p = '\0';
                 p++;
@@ -458,6 +468,43 @@ static int split_csv_line(char *line, char *fields[], int max_fields) {
         }
     }
     return count;
+}
+
+/* 只接受完整的非負十進位數，防止 12abc 或 NaN 混入帳目。 */
+int parse_money(const char *s, double *amount) {
+    char *end;
+    if (!s || !amount || !*s || strspn(s, "0123456789.") != strlen(s)) return 0;
+    *amount = strtod(s, &end);
+    return end != s && !*end && isfinite(*amount);
+}
+
+static int parse_csv_tx(char **fields, int n, const ExchangeRates *rates, Transaction *tx) {
+    if ((n != 4 && n != 6 && n != 7) || !is_valid_date_str(fields[0])) return 0;
+    strcpy(tx->date, fields[0]);
+    if (!strcmp(fields[1], "收入") || !strcmp(fields[1], "INCOME")) tx->type = TX_INCOME;
+    else if (!strcmp(fields[1], "支出") || !strcmp(fields[1], "EXPENSE")) tx->type = TX_EXPENSE;
+    else return 0;
+
+    tx->category = zh_to_category(fields[2]);
+    if (strcmp(category_to_zh(tx->category), fields[2])) return 0;
+    if (!parse_money(fields[3], &tx->amount_twd)) return 0;
+    if (n == 4 || (!fields[4][0] && !fields[5][0])) {
+        strcpy(tx->currency, "TWD");
+        tx->original_amount = tx->amount_twd;
+    } else {
+        const char *code = fields[4];
+        if (strcmp(code, "TWD") && strcmp(code, "USD") && strcmp(code, "JPY") &&
+            strcmp(code, "EUR") && strcmp(code, "KRW")) return 0;
+        strcpy(tx->currency, code);
+        if (!parse_money(fields[5], &tx->original_amount) || tx->original_amount <= 0) return 0;
+        if (tx->amount_twd == 0)
+            tx->amount_twd = convert_to_twd(tx->original_amount, code, rates);
+    }
+    if (n == 7) {
+        if (strlen(fields[6]) >= sizeof(tx->note)) return 0;
+        strcpy(tx->note, fields[6]);
+    }
+    return tx->amount_twd > 0 && isfinite(tx->amount_twd);
 }
 
 int import_transactions_csv(const char *filepath_utf8, TransactionList *out_list, const ExchangeRates *rates, int *out_skipped) {
@@ -477,9 +524,15 @@ int import_transactions_csv(const char *filepath_utf8, TransactionList *out_list
         char *cursor = line;
         char *fields[8];
         int nfields;
-        Transaction tx;
+        Transaction tx = {0};
 
         line_no++;
+        if (!strchr(line, '\n') && !feof(fp)) {
+            int ch;
+            while ((ch = fgetc(fp)) != EOF && ch != '\n') {}
+            skipped++;
+            continue;
+        }
         trim_crlf(cursor);
         if (line_no == 1 &&
             (unsigned char)cursor[0] == 0xEF &&
@@ -490,54 +543,22 @@ int import_transactions_csv(const char *filepath_utf8, TransactionList *out_list
         if (cursor[0] == '\0') continue;
 
         /* 跳過標題列 */
-        if (line_no == 1 && strstr(cursor, "日期") != NULL) continue;
+        if (line_no == 1 && strncmp(cursor, "日期,", strlen("日期,")) == 0) continue;
 
         nfields = split_csv_line(cursor, fields, 8);
-        if (nfields < 4 || !is_valid_date_str(fields[0])) {
+        if (!parse_csv_tx(fields, nfields, rates, &tx)) {
             skipped++;
             continue;
         }
-
-        memset(&tx, 0, sizeof(tx));
-        strncpy(tx.date, fields[0], MAX_DATE_LEN - 1);
-
-        if (strcmp(fields[1], "收入") == 0 || strcmp(fields[1], "INCOME") == 0) {
-            tx.type = TX_INCOME;
-        } else {
-            tx.type = TX_EXPENSE;
+        if (!tx_list_push(out_list, &tx)) {
+            fclose(fp);
+            return -1;
         }
-
-        tx.category = zh_to_category(fields[2]);
-        tx.amount_twd = atof(fields[3]);
-
-        if (nfields >= 6 && fields[4][0] != '\0') {
-            strncpy(tx.currency, fields[4], MAX_CURRENCY_LEN - 1);
-            tx.original_amount = atof(fields[5]);
-            if (tx.amount_twd <= 0.0 && tx.original_amount > 0.0) {
-                tx.amount_twd = convert_to_twd(tx.original_amount, tx.currency, rates);
-            }
-        } else {
-            strncpy(tx.currency, "TWD", MAX_CURRENCY_LEN - 1);
-            tx.original_amount = tx.amount_twd;
-        }
-
-        if (nfields >= 7) {
-            strncpy(tx.note, fields[6], MAX_NOTE_LEN - 1);
-        }
-
-        if (tx.amount_twd <= 0.0) {
-            skipped++;
-            continue;
-        }
-
-        if (tx_list_push(out_list, &tx)) {
-            imported++;
-        } else {
-            skipped++;
-        }
+        imported++;
     }
 
-    fclose(fp);
+    int failed = ferror(fp);
+    if (fclose(fp) != 0 || failed) return -1;
     if (out_skipped) *out_skipped = skipped;
     return imported;
 }
@@ -545,9 +566,8 @@ int import_transactions_csv(const char *filepath_utf8, TransactionList *out_list
 int save_budget_config(const char *filepath, double monthly_budget) {
     FILE *fp = open_file_utf8(filepath, "wb");
     if (!fp) return 0;
-    fprintf(fp, "monthly_budget=%.2f\n", monthly_budget);
-    fclose(fp);
-    return 1;
+    int written = fprintf(fp, "monthly_budget=%.2f\n", monthly_budget);
+    return fclose(fp) == 0 && written > 0;
 }
 
 int load_budget_config(const char *filepath, double *out_monthly_budget) {

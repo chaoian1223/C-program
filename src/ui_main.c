@@ -290,8 +290,7 @@ static int read_form_tx(Transaction *out_tx) {
     if (out_tx->category < 0 || out_tx->category >= CAT_COUNT) out_tx->category = CAT_OTHER;
 
     get_ctrl_utf8(g_app.hEditAmt, amt_str, sizeof(amt_str));
-    out_tx->original_amount = atof(amt_str);
-    if (out_tx->original_amount <= 0.0) {
+    if (!parse_money(amt_str, &out_tx->original_amount) || out_tx->original_amount <= 0.0) {
         MessageBoxW(g_app.hwnd, L"請輸入大於 0 的金額。", L"輸入提示", MB_ICONWARNING);
         return 0;
     }
@@ -406,9 +405,8 @@ static LRESULT CALLBACK BudgetDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 char buf[64];
                 double val;
                 get_ctrl_utf8(data->hEdit, buf, sizeof(buf));
-                val = atof(buf);
-                if (val < 0.0) {
-                    MessageBoxW(hwnd, L"預算金額不能為負數。", L"提示", MB_ICONWARNING);
+                if (!parse_money(buf, &val)) {
+                    MessageBoxW(hwnd, L"請輸入非負數字，停用預算請填 0。", L"提示", MB_ICONWARNING);
                     return 0;
                 }
                 data->value = val;
@@ -473,10 +471,14 @@ static void show_budget_dialog(void) {
     SetForegroundWindow(g_app.hwnd);
 
     if (data.confirmed) {
+        if (!db_set_budget(&g_app.db, data.value)) {
+            MessageBoxW(g_app.hwnd, L"預算寫入失敗，保留原設定。", L"錯誤", MB_ICONERROR);
+            return;
+        }
         g_app.monthly_budget = data.value;
-        db_set_budget(&g_app.db, g_app.monthly_budget);
-        save_budget_config(g_app.cfg_path, g_app.monthly_budget);
-        refresh_data_and_ui("已更新每月預算上限並同步寫入資料庫與設定檔。");
+        refresh_data_and_ui(save_budget_config(g_app.cfg_path, data.value)
+            ? "已更新每月預算上限並同步寫入資料庫與設定檔。"
+            : "預算已存入資料庫，但設定檔寫入失敗。");
     }
 }
 
@@ -574,11 +576,21 @@ static void on_import_csv(void) {
             return;
         }
 
-        sqlite3_exec(g_app.db.conn, "BEGIN TRANSACTION;", NULL, NULL, NULL);
-        for (i = 0; i < tmp.count; i++) {
-            if (db_insert_tx(&g_app.db, &tmp.items[i], NULL)) saved++;
+        if (sqlite3_exec(g_app.db.conn, "BEGIN TRANSACTION;", NULL, NULL, NULL) != SQLITE_OK) {
+            tx_list_free(&tmp);
+            MessageBoxW(g_app.hwnd, L"無法開始匯入，請稍後再試。", L"匯入錯誤", MB_ICONERROR);
+            return;
         }
-        sqlite3_exec(g_app.db.conn, "COMMIT;", NULL, NULL, NULL);
+        for (i = 0; i < tmp.count; i++) {
+            if (!db_insert_tx(&g_app.db, &tmp.items[i], NULL)) break;
+            saved++;
+        }
+        if (saved != imported || sqlite3_exec(g_app.db.conn, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
+            sqlite3_exec(g_app.db.conn, "ROLLBACK;", NULL, NULL, NULL);
+            tx_list_free(&tmp);
+            MessageBoxW(g_app.hwnd, L"資料庫寫入失敗，已取消本次匯入。", L"匯入錯誤", MB_ICONERROR);
+            return;
+        }
         tx_list_free(&tmp);
 
         {
@@ -882,6 +894,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             snprintf(g_app.db_path, sizeof(g_app.db_path), "%sfinance.db", exe_dir);
             snprintf(g_app.cfg_path, sizeof(g_app.cfg_path), "%sconfig.ini", exe_dir);
 
+            wchar_t db_file[MAX_PATH];
+            charts_utf8_to_wide(g_app.db_path, db_file, MAX_PATH);
+            int new_db = GetFileAttributesW(db_file) == INVALID_FILE_ATTRIBUTES &&
+                         GetLastError() == ERROR_FILE_NOT_FOUND;
             if (!db_open(&g_app.db, g_app.db_path)) {
                 MessageBoxW(hwnd, L"無法初始化 SQLite 資料庫 finance.db。", L"嚴重錯誤", MB_ICONERROR);
                 return -1;
@@ -897,7 +913,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             db_load_fx_rates(&g_app.db, &g_app.rates);
 
             /* 首次執行自動載入展示用資料，讓介面與圖表立刻完整呈現 */
-            if (db_count_all_tx(&g_app.db) == 0) {
+            if (new_db && db_count_all_tx(&g_app.db) == 0) {
                 db_seed_demo_data(&g_app.db, &g_app.rates);
             }
 
