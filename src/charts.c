@@ -77,9 +77,9 @@ static void format_money_w(double val, wchar_t *out, int out_cch) {
     tmp[j] = L'\0';
 
     if (neg) {
-        swprintf(out, out_cch, L"-$%s", tmp);
+        swprintf(out, out_cch, L"-$%ls", tmp);
     } else {
-        swprintf(out, out_cch, L"$%s", tmp);
+        swprintf(out, out_cch, L"$%ls", tmp);
     }
 }
 
@@ -125,9 +125,9 @@ static void draw_kpi_cards(
     COLORREF accents[4];
 
     charts_utf8_to_wide(scope_label_utf8 ? scope_label_utf8 : "目前檢視", scope_w, 64);
-    swprintf(titles[0], 96, L"%s總收入", scope_w);
-    swprintf(titles[1], 96, L"%s總支出", scope_w);
-    swprintf(titles[2], 96, L"%s結餘", scope_w);
+    swprintf(titles[0], 96, L"%ls總收入", scope_w);
+    swprintf(titles[1], 96, L"%ls總支出", scope_w);
+    swprintf(titles[2], 96, L"%ls結餘", scope_w);
     swprintf(titles[3], 96, L"預算使用率");
 
     accents[0] = CLR_INCOME;
@@ -231,10 +231,10 @@ static void draw_kpi_cards(
 
             format_money_w(summary->budget_limit, limit_w, 48);
             if (summary->is_over_budget) {
-                swprintf(sub_str, 96, L"超支警示！預算上限 %s", limit_w);
+                swprintf(sub_str, 96, L"超支警示！預算上限 %ls", limit_w);
                 SetTextColor(hdc, CLR_EXPENSE);
             } else {
-                swprintf(sub_str, 96, L"月預算上限：%s", limit_w);
+                swprintf(sub_str, 96, L"月預算上限：%ls", limit_w);
                 SetTextColor(hdc, CLR_TEXT_MUTED);
             }
             rs.top = bar_y + bar_h + 2;
@@ -247,6 +247,26 @@ static void draw_kpi_cards(
     DeleteObject(f_title);
     DeleteObject(f_val);
     DeleteObject(f_sub);
+}
+
+/* 將所有分類放入可用高度，資料少時維持寬鬆間距。 */
+static int chart_legend_row_height(int available_height, int rows) {
+    int height = rows > 0 ? available_height / rows : 0;
+    return height > 24 ? 24 : height;
+}
+
+/* 本圖以 5000 的倍數為上限、分成 4 格；刻度最多有兩位小數。 */
+static void chart_format_axis_tick(double value, wchar_t *out, int out_cch) {
+    if (value < 1000.0) {
+        swprintf(out, out_cch, L"%.0f", value);
+    } else {
+        double thousands = value / 1000.0;
+        if (fabs(thousands - floor(thousands + 0.5)) < 0.000001) {
+            swprintf(out, out_cch, L"%.0fk", thousands);
+        } else {
+            swprintf(out, out_cch, L"%.2fk", thousands);
+        }
+    }
 }
 
 static void draw_donut_chart_panel(
@@ -264,7 +284,7 @@ static void draw_donut_chart_panel(
     RECT rt;
     int avail_h, diameter, cx, cy, r_outer, r_inner;
     int legend_x, legend_y, legend_row_h;
-    int i, shown = 0;
+    int i, shown = 0, rows = 0, swatch_top;
 
     draw_round_card(hdc, panel, CLR_CARD, CLR_BORDER, 10);
     SetBkMode(hdc, TRANSPARENT);
@@ -302,7 +322,6 @@ static void draw_donut_chart_panel(
     /* 繪製扇形 */
     {
         double start_deg = 90.0; /* 從 12 點鐘方向開始順時針繪製 */
-        double accum = 0.0;
         for (i = 0; i < CAT_COUNT; i++) {
             if (cat_stats[i].amount <= 0.0) continue;
             {
@@ -333,7 +352,6 @@ static void draw_donut_chart_panel(
                 DeleteObject(pen);
 
                 start_deg = end_deg;
-                accum += cat_stats[i].amount;
             }
         }
     }
@@ -367,16 +385,21 @@ static void draw_donut_chart_panel(
         DrawTextW(hdc, money, -1, &c2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    /* 右側圖例 (最多顯示前 7 項，避免擁擠) */
+    /* 圖例與圓環使用同一組分類，不遺漏第八項以後的資料。 */
     legend_x = cx + r_outer + 24;
     legend_y = panel->top + 46;
-    legend_row_h = 24;
+    for (i = 0; i < CAT_COUNT; i++) {
+        if (cat_stats[i].amount > 0.0) rows++;
+    }
+    legend_row_h = chart_legend_row_height(panel->bottom - legend_y - 12, rows);
+    swatch_top = (legend_row_h - 8) / 2;
     SelectObject(hdc, f_leg);
 
-    for (i = 0; i < CAT_COUNT && shown < 7; i++) {
+    for (i = 0; i < CAT_COUNT && legend_row_h >= 12; i++) {
         if (cat_stats[i].amount <= 0.0) continue;
         {
-            RECT sw = { legend_x, legend_y + shown * legend_row_h + 5, legend_x + 12, legend_y + shown * legend_row_h + 17 };
+            int row_top = legend_y + shown * legend_row_h;
+            RECT sw = { legend_x, row_top + swatch_top, legend_x + 12, row_top + swatch_top + 8 };
             HBRUSH br = CreateSolidBrush(PIE_PALETTE[cat_stats[i].category % CAT_COUNT]);
             wchar_t cat_w[32];
             wchar_t money_w[48];
@@ -388,7 +411,7 @@ static void draw_donut_chart_panel(
 
             charts_utf8_to_wide(category_to_zh(cat_stats[i].category), cat_w, 32);
             format_money_w(cat_stats[i].amount, money_w, 48);
-            swprintf(line_w, 96, L"%s  %.1f%%  (%s)", cat_w, cat_stats[i].percentage, money_w);
+            swprintf(line_w, 96, L"%ls  %.1f%%  (%ls)", cat_w, cat_stats[i].percentage, money_w);
 
             SetTextColor(hdc, CLR_TEXT_DARK);
             DrawTextW(hdc, line_w, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -476,11 +499,7 @@ static void draw_bar_chart_panel(
             MoveToEx(hdc, plot_left, y, NULL);
             LineTo(hdc, plot_right, y);
 
-            if (tick_val >= 1000.0) {
-                swprintf(tick_w, 32, L"%.0fk", tick_val / 1000.0);
-            } else {
-                swprintf(tick_w, 32, L"%.0f", tick_val);
-            }
+            chart_format_axis_tick(tick_val, tick_w, 32);
             DrawTextW(hdc, tick_w, -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
 
