@@ -1,52 +1,29 @@
 #include "db.h"
-
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static int init_schema(FinanceDB *db) {
-    const char *sql =
-        "CREATE TABLE IF NOT EXISTS transactions ("
-        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
-        "  date TEXT NOT NULL,"
-        "  type INTEGER NOT NULL,"
-        "  category INTEGER NOT NULL,"
-        "  amount_twd REAL NOT NULL,"
-        "  currency TEXT NOT NULL DEFAULT 'TWD',"
-        "  original_amount REAL NOT NULL,"
-        "  note TEXT DEFAULT ''"
-        ");"
-        "CREATE TABLE IF NOT EXISTS settings ("
-        "  key TEXT PRIMARY KEY,"
-        "  value TEXT NOT NULL"
-        ");"
-        "CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(date);";
+static int exec_sql(FinanceDB *db, const char *sql) {
+    return db && db->conn && sqlite3_exec(db->conn, sql, NULL, NULL, NULL) == SQLITE_OK;
+}
 
-    char *errmsg = NULL;
-    int rc = sqlite3_exec(db->conn, sql, NULL, NULL, &errmsg);
-    if (rc != SQLITE_OK) {
-        sqlite3_free(errmsg);
-        return 0;
-    }
-    return 1;
+static int init_schema(FinanceDB *db) {
+    return exec_sql(db,
+        "CREATE TABLE IF NOT EXISTS transactions ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL,"
+        "type INTEGER NOT NULL, category INTEGER NOT NULL, amount_twd REAL NOT NULL,"
+        "currency TEXT NOT NULL DEFAULT 'TWD', original_amount REAL NOT NULL, note TEXT DEFAULT '');"
+        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(date);");
 }
 
 int db_open(FinanceDB *db, const char *db_path_utf8) {
-    int rc;
     if (!db || !db_path_utf8) return 0;
     db->conn = NULL;
-
-    rc = sqlite3_open(db_path_utf8, &db->conn);
-    if (rc != SQLITE_OK) {
-        if (db->conn) {
-            sqlite3_close(db->conn);
-            db->conn = NULL;
-        }
-        return 0;
-    }
-
-    if (!init_schema(db)) {
-        sqlite3_close(db->conn);
+    if (sqlite3_open(db_path_utf8, &db->conn) != SQLITE_OK || !init_schema(db)) {
+        if (db->conn) sqlite3_close(db->conn);
         db->conn = NULL;
         return 0;
     }
@@ -54,261 +31,250 @@ int db_open(FinanceDB *db, const char *db_path_utf8) {
 }
 
 void db_close(FinanceDB *db) {
-    if (!db) return;
-    if (db->conn) {
-        sqlite3_close(db->conn);
-        db->conn = NULL;
-    }
+    if (db && db->conn && sqlite3_close(db->conn) == SQLITE_OK) db->conn = NULL;
+}
+
+static int valid_tx(const Transaction *tx) {
+    return tx && memchr(tx->date, '\0', sizeof(tx->date)) &&
+        memchr(tx->currency, '\0', sizeof(tx->currency)) &&
+        memchr(tx->note, '\0', sizeof(tx->note)) && is_valid_date_str(tx->date) &&
+        (tx->type == TX_EXPENSE || tx->type == TX_INCOME) &&
+        tx->category >= 0 && tx->category < CAT_COUNT &&
+        isfinite(tx->amount_twd) && tx->amount_twd > 0 &&
+        isfinite(tx->original_amount) && tx->original_amount > 0 &&
+        (!tx->currency[0] || strcmp(tx->currency, "TWD") == 0 ||
+         strcmp(tx->currency, "USD") == 0 || strcmp(tx->currency, "JPY") == 0 ||
+         strcmp(tx->currency, "EUR") == 0 || strcmp(tx->currency, "KRW") == 0);
+}
+
+static int bind_tx(sqlite3_stmt *stmt, const Transaction *tx) {
+    return sqlite3_bind_text(stmt, 1, tx->date, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_int(stmt, 2, tx->type) == SQLITE_OK &&
+        sqlite3_bind_int(stmt, 3, tx->category) == SQLITE_OK &&
+        sqlite3_bind_double(stmt, 4, tx->amount_twd) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 5, tx->currency[0] ? tx->currency : "TWD", -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_double(stmt, 6, tx->original_amount) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 7, tx->note, -1, SQLITE_TRANSIENT) == SQLITE_OK;
 }
 
 int db_insert_tx(FinanceDB *db, const Transaction *tx, int *out_new_id) {
-    const char *sql =
-        "INSERT INTO transactions (date, type, category, amount_twd, currency, original_amount, note) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?);";
+    const char *sql = "INSERT INTO transactions (date,type,category,amount_twd,currency,original_amount,note) VALUES (?,?,?,?,?,?,?);";
     sqlite3_stmt *stmt = NULL;
     int ok = 0;
-
-    if (!db || !db->conn || !tx) return 0;
-    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        return 0;
-    }
-
-    sqlite3_bind_text(stmt, 1, tx->date, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmt, 2, (int)tx->type);
-    sqlite3_bind_int(stmt, 3, (int)tx->category);
-    sqlite3_bind_double(stmt, 4, tx->amount_twd);
-    sqlite3_bind_text(stmt, 5, tx->currency[0] ? tx->currency : "TWD", -1, SQLITE_TRANSIENT);
-    sqlite3_bind_double(stmt, 6, tx->original_amount);
-    sqlite3_bind_text(stmt, 7, tx->note, -1, SQLITE_TRANSIENT);
-
-    if (sqlite3_step(stmt) == SQLITE_DONE) {
+    if (!db || !db->conn || !valid_tx(tx)) return 0;
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) return 0;
+    if (bind_tx(stmt, tx) && sqlite3_step(stmt) == SQLITE_DONE) {
+        sqlite3_int64 id = sqlite3_last_insert_rowid(db->conn);
         ok = 1;
-        if (out_new_id) {
-            *out_new_id = (int)sqlite3_last_insert_rowid(db->conn);
-        }
+        if (out_new_id) *out_new_id = id <= INT_MAX && id > 0 ? (int)id : 0;
     }
-
     sqlite3_finalize(stmt);
     return ok;
 }
 
 int db_update_tx(FinanceDB *db, const Transaction *tx) {
-    const char *sql =
-        "UPDATE transactions "
-        "SET date = ?, type = ?, category = ?, amount_twd = ?, currency = ?, original_amount = ?, note = ? "
-        "WHERE id = ?;";
+    const char *sql = "UPDATE transactions SET date=?,type=?,category=?,amount_twd=?,currency=?,original_amount=?,note=? WHERE id=?;";
     sqlite3_stmt *stmt = NULL;
     int ok = 0;
-
-    if (!db || !db->conn || !tx || tx->id <= 0) return 0;
-    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        return 0;
-    }
-
-    sqlite3_bind_text(stmt, 1, tx->date, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmt, 2, (int)tx->type);
-    sqlite3_bind_int(stmt, 3, (int)tx->category);
-    sqlite3_bind_double(stmt, 4, tx->amount_twd);
-    sqlite3_bind_text(stmt, 5, tx->currency[0] ? tx->currency : "TWD", -1, SQLITE_TRANSIENT);
-    sqlite3_bind_double(stmt, 6, tx->original_amount);
-    sqlite3_bind_text(stmt, 7, tx->note, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmt, 8, tx->id);
-
-    if (sqlite3_step(stmt) == SQLITE_DONE) {
-        ok = 1;
-    }
-
+    if (!db || !db->conn || !valid_tx(tx) || tx->id <= 0) return 0;
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) return 0;
+    if (bind_tx(stmt, tx) && sqlite3_bind_int(stmt, 8, tx->id) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_DONE) ok = sqlite3_changes(db->conn) > 0;
     sqlite3_finalize(stmt);
     return ok;
 }
 
 int db_delete_tx(FinanceDB *db, int tx_id) {
-    const char *sql = "DELETE FROM transactions WHERE id = ?;";
     sqlite3_stmt *stmt = NULL;
     int ok = 0;
-
     if (!db || !db->conn || tx_id <= 0) return 0;
-    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        return 0;
-    }
-
-    sqlite3_bind_int(stmt, 1, tx_id);
-    if (sqlite3_step(stmt) == SQLITE_DONE) {
-        ok = 1;
-    }
-
+    if (sqlite3_prepare_v2(db->conn, "DELETE FROM transactions WHERE id=?;", -1, &stmt, NULL) != SQLITE_OK) return 0;
+    if (sqlite3_bind_int(stmt, 1, tx_id) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_DONE)
+        ok = sqlite3_changes(db->conn) > 0;
     sqlite3_finalize(stmt);
     return ok;
 }
 
-int db_query_tx(FinanceDB *db, const FilterCriteria *filter, TransactionList *out_list) {
-    const char *sql =
-        "SELECT id, date, type, category, amount_twd, currency, original_amount, note "
-        "FROM transactions ORDER BY date DESC, id DESC;";
-    sqlite3_stmt *stmt = NULL;
+static void copy_column(sqlite3_stmt *stmt, int col, char *dst, size_t size) {
+    const unsigned char *value = sqlite3_column_text(stmt, col);
+    if (!size) return;
+    snprintf(dst, size, "%s", value ? (const char *)value : "");
+}
 
+static int valid_month(const char *s) {
+    size_t i;
+    if (!s || strlen(s) != 7 || s[4] != '-') return 0;
+    for (i = 0; i < 7; ++i) if (i != 4 && (s[i] < '0' || s[i] > '9')) return 0;
+    return s[5] <= '1' && ((s[5] == '0' && s[6] >= '1') || (s[5] == '1' && s[6] <= '2'));
+}
+
+int db_query_tx(FinanceDB *db, const FilterCriteria *filter, TransactionList *out_list) {
+    char sql[256] = "SELECT id,date,type,category,amount_twd,currency,original_amount,note FROM transactions WHERE 1=1";
+    sqlite3_stmt *stmt = NULL;
+    int param = 1, rc;
+    int has_month = filter && filter->month[0];
+    int has_type = filter && filter->type_filter != -1;
     if (!db || !db->conn || !out_list) return 0;
     tx_list_clear(out_list);
-
-    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        return 0;
+    if (filter && (!memchr(filter->month, '\0', sizeof(filter->month)) ||
+                   !memchr(filter->keyword, '\0', sizeof(filter->keyword)))) return 0;
+    if (has_month && !valid_month(filter->month)) return 0;
+    if (has_type && filter->type_filter != TX_EXPENSE && filter->type_filter != TX_INCOME) return 0;
+    if (has_month) strcat(sql, " AND date >= ? AND date < ?");
+    if (has_type) strcat(sql, " AND type = ?");
+    strcat(sql, " ORDER BY date DESC,id DESC;");
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) return 0;
+    if (has_month) {
+        char upper[MAX_MONTH_LEN + 1];
+        snprintf(upper, sizeof(upper), "%sz", filter->month);
+        if (sqlite3_bind_text(stmt, param++, filter->month, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_bind_text(stmt, param++, upper, -1, SQLITE_TRANSIENT) != SQLITE_OK) goto fail;
     }
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
+    if (has_type && sqlite3_bind_int(stmt, param, filter->type_filter) != SQLITE_OK) goto fail;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         Transaction tx;
-        const unsigned char *text_ptr;
+        const char *cat;
         memset(&tx, 0, sizeof(tx));
-
         tx.id = sqlite3_column_int(stmt, 0);
-
-        text_ptr = sqlite3_column_text(stmt, 1);
-        if (text_ptr) strncpy(tx.date, (const char *)text_ptr, MAX_DATE_LEN - 1);
-
+        copy_column(stmt, 1, tx.date, sizeof(tx.date));
         tx.type = (TxType)sqlite3_column_int(stmt, 2);
         tx.category = (TxCategory)sqlite3_column_int(stmt, 3);
         tx.amount_twd = sqlite3_column_double(stmt, 4);
-
-        text_ptr = sqlite3_column_text(stmt, 5);
-        if (text_ptr) strncpy(tx.currency, (const char *)text_ptr, MAX_CURRENCY_LEN - 1);
-        else strncpy(tx.currency, "TWD", MAX_CURRENCY_LEN - 1);
-
+        copy_column(stmt, 5, tx.currency, sizeof(tx.currency));
         tx.original_amount = sqlite3_column_double(stmt, 6);
-
-        text_ptr = sqlite3_column_text(stmt, 7);
-        if (text_ptr) strncpy(tx.note, (const char *)text_ptr, MAX_NOTE_LEN - 1);
-
-        /* 套用篩選條件 */
-        if (filter) {
-            if (filter->month[0] != '\0' && strncmp(tx.date, filter->month, 7) != 0) {
-                continue;
-            }
-            if (filter->type_filter != -1 && (int)tx.type != filter->type_filter) {
-                continue;
-            }
-            if (filter->keyword[0] != '\0') {
-                const char *cat_name = category_to_zh(tx.category);
-                if (!strstr(tx.note, filter->keyword) &&
-                    !strstr(cat_name, filter->keyword) &&
-                    !strstr(tx.currency, filter->keyword)) {
-                    continue;
-                }
-            }
-        }
-
-        if (!tx_list_push(out_list, &tx)) {
-            sqlite3_finalize(stmt);
-            return 0;
-        }
+        copy_column(stmt, 7, tx.note, sizeof(tx.note));
+        cat = category_to_zh(tx.category);
+        if (filter && filter->keyword[0] && !strstr(tx.note, filter->keyword) &&
+            !strstr(cat, filter->keyword) && !strstr(tx.currency, filter->keyword)) continue;
+        if (!tx_list_push(out_list, &tx)) goto fail;
     }
-
     sqlite3_finalize(stmt);
-    return 1;
+    if (rc == SQLITE_DONE) return 1;
+    tx_list_clear(out_list);
+    return 0;
+fail:
+    sqlite3_finalize(stmt);
+    tx_list_clear(out_list);
+    return 0;
 }
 
 int db_count_all_tx(FinanceDB *db) {
-    const char *sql = "SELECT COUNT(*) FROM transactions;";
     sqlite3_stmt *stmt = NULL;
-    int count = 0;
-
-    if (!db || !db->conn) return 0;
-    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        return 0;
-    }
+    int count = -1;
+    if (!db || !db->conn) return -1;
+    if (sqlite3_prepare_v2(db->conn, "SELECT COUNT(*) FROM transactions;", -1, &stmt, NULL) != SQLITE_OK) return -1;
     if (sqlite3_step(stmt) == SQLITE_ROW) {
-        count = sqlite3_column_int(stmt, 0);
+        sqlite3_int64 n = sqlite3_column_int64(stmt, 0);
+        if (n >= 0 && n <= INT_MAX) count = (int)n;
     }
     sqlite3_finalize(stmt);
     return count;
 }
 
 static int db_set_setting(FinanceDB *db, const char *key, const char *value) {
-    const char *sql =
-        "INSERT INTO settings (key, value) VALUES (?, ?) "
-        "ON CONFLICT(key) DO UPDATE SET value = excluded.value;";
+    const char *sql = "INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value;";
     sqlite3_stmt *stmt = NULL;
     int ok = 0;
-
     if (!db || !db->conn || !key || !value) return 0;
-    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        return 0;
-    }
-    sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, value, -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(stmt) == SQLITE_DONE) {
-        ok = 1;
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) return 0;
+    if (sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 2, value, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_DONE) ok = 1;
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+static int db_get_setting(FinanceDB *db, const char *key, char *out, size_t size) {
+    sqlite3_stmt *stmt = NULL;
+    int ok = 0;
+    if (!db || !db->conn || !key || !out || !size) return 0;
+    if (sqlite3_prepare_v2(db->conn, "SELECT value FROM settings WHERE key=?;", -1, &stmt, NULL) != SQLITE_OK) return 0;
+    if (sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char *value = sqlite3_column_text(stmt, 0);
+        if (value && strlen((const char *)value) < size) {
+            memcpy(out, value, strlen((const char *)value) + 1);
+            ok = 1;
+        }
     }
     sqlite3_finalize(stmt);
     return ok;
 }
 
-static int db_get_setting(FinanceDB *db, const char *key, char *out_buf, size_t out_size) {
-    const char *sql = "SELECT value FROM settings WHERE key = ?;";
-    sqlite3_stmt *stmt = NULL;
-    int found = 0;
-
-    if (!db || !db->conn || !key || !out_buf || out_size == 0) return 0;
-    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        return 0;
-    }
-    sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        const unsigned char *val = sqlite3_column_text(stmt, 0);
-        if (val) {
-            strncpy(out_buf, (const char *)val, out_size - 1);
-            out_buf[out_size - 1] = '\0';
-            found = 1;
-        }
-    }
-    sqlite3_finalize(stmt);
-    return found;
-}
-
-int db_set_budget(FinanceDB *db, double monthly_budget) {
-    char buf[64];
-    snprintf(buf, sizeof(buf), "%.2f", monthly_budget);
-    return db_set_setting(db, "monthly_budget", buf);
-}
-
-int db_get_budget(FinanceDB *db, double *out_monthly_budget) {
-    char buf[64];
-    if (!out_monthly_budget) return 0;
-    if (!db_get_setting(db, "monthly_budget", buf, sizeof(buf))) {
-        *out_monthly_budget = 30000.0; /* 預設每月預算 30,000 元 */
-        return 0;
-    }
-    *out_monthly_budget = atof(buf);
+static int parse_number(const char *s, double *out) {
+    char *end;
+    double value;
+    if (!s || !out || !*s) return 0;
+    value = strtod(s, &end);
+    if (*end || end == s || !isfinite(value)) return 0;
+    *out = value;
     return 1;
+}
+
+int db_set_budget(FinanceDB *db, double budget) {
+    char buf[64];
+    int n;
+    if (!isfinite(budget) || budget < 0) return 0;
+    n = snprintf(buf, sizeof(buf), "%.2f", budget);
+    return n >= 0 && (size_t)n < sizeof(buf) && db_set_setting(db, "monthly_budget", buf);
+}
+
+int db_get_budget(FinanceDB *db, double *out) {
+    char buf[64];
+    double value;
+    if (!out) return 0;
+    *out = 30000.0;
+    if (!db_get_setting(db, "monthly_budget", buf, sizeof(buf)) ||
+        !parse_number(buf, &value) || value < 0) return 0;
+    *out = value;
+    return 1;
+}
+
+static void rollback_savepoint(FinanceDB *db, const char *rollback, const char *release) {
+    exec_sql(db, rollback);
+    exec_sql(db, release);
 }
 
 int db_save_fx_rates(FinanceDB *db, const ExchangeRates *rates) {
+    const char *keys[] = {"fx_usd", "fx_jpy", "fx_eur", "fx_krw"};
+    double values[4];
+    size_t i;
     char buf[64];
-    if (!rates) return 0;
-    snprintf(buf, sizeof(buf), "%.6f", rates->usd_to_twd);
-    db_set_setting(db, "fx_usd", buf);
-    snprintf(buf, sizeof(buf), "%.6f", rates->jpy_to_twd);
-    db_set_setting(db, "fx_jpy", buf);
-    snprintf(buf, sizeof(buf), "%.6f", rates->eur_to_twd);
-    db_set_setting(db, "fx_eur", buf);
-    snprintf(buf, sizeof(buf), "%.6f", rates->krw_to_twd);
-    db_set_setting(db, "fx_krw", buf);
-    db_set_setting(db, "fx_updated_at", rates->updated_at);
+    if (!db || !db->conn || !rates || !memchr(rates->updated_at, '\0', sizeof(rates->updated_at))) return 0;
+    values[0] = rates->usd_to_twd; values[1] = rates->jpy_to_twd;
+    values[2] = rates->eur_to_twd; values[3] = rates->krw_to_twd;
+    for (i = 0; i < 4; ++i) if (!isfinite(values[i]) || values[i] <= 0) return 0;
+    if (!exec_sql(db, "SAVEPOINT finance_fx;") ) return 0;
+    for (i = 0; i < 4; ++i) {
+        int n = snprintf(buf, sizeof(buf), "%.17g", values[i]);
+        if (n < 0 || (size_t)n >= sizeof(buf) || !db_set_setting(db, keys[i], buf)) goto fail;
+    }
+    if (!db_set_setting(db, "fx_updated_at", rates->updated_at) ||
+        !exec_sql(db, "RELEASE finance_fx;")) goto fail;
     return 1;
+fail:
+    rollback_savepoint(db, "ROLLBACK TO finance_fx;", "RELEASE finance_fx;");
+    return 0;
 }
 
-int db_load_fx_rates(FinanceDB *db, ExchangeRates *out_rates) {
+int db_load_fx_rates(FinanceDB *db, ExchangeRates *out) {
+    const char *keys[] = {"fx_usd", "fx_jpy", "fx_eur", "fx_krw"};
+    double *values[4];
+    ExchangeRates rates;
     char buf[64];
-    if (!out_rates) return 0;
-    fx_rates_init_default(out_rates);
-
-    if (!db_get_setting(db, "fx_usd", buf, sizeof(buf))) return 0;
-    out_rates->usd_to_twd = atof(buf);
-    if (db_get_setting(db, "fx_jpy", buf, sizeof(buf))) out_rates->jpy_to_twd = atof(buf);
-    if (db_get_setting(db, "fx_eur", buf, sizeof(buf))) out_rates->eur_to_twd = atof(buf);
-    if (db_get_setting(db, "fx_krw", buf, sizeof(buf))) out_rates->krw_to_twd = atof(buf);
-    if (db_get_setting(db, "fx_updated_at", buf, sizeof(buf))) {
-        strncpy(out_rates->updated_at, buf, sizeof(out_rates->updated_at) - 1);
+    size_t i;
+    if (!out) return 0;
+    fx_rates_init_default(out);
+    rates = *out;
+    values[0] = &rates.usd_to_twd; values[1] = &rates.jpy_to_twd;
+    values[2] = &rates.eur_to_twd; values[3] = &rates.krw_to_twd;
+    for (i = 0; i < 4; ++i) {
+        if (!db_get_setting(db, keys[i], buf, sizeof(buf)) ||
+            !parse_number(buf, values[i]) || *values[i] <= 0) return 0;
     }
-    out_rates->is_online = 0; /* 從本地快取讀取 */
+    if (db_get_setting(db, "fx_updated_at", buf, sizeof(buf)) && strlen(buf) < sizeof(rates.updated_at))
+        strcpy(rates.updated_at, buf);
+    rates.is_online = 0;
+    *out = rates;
     return 1;
 }
 
@@ -391,25 +357,23 @@ int db_seed_demo_data(FinanceDB *db, const ExchangeRates *rates) {
 
     size_t i;
     int inserted = 0;
-    if (!db || !db->conn) return 0;
-
-    sqlite3_exec(db->conn, "BEGIN TRANSACTION;", NULL, NULL, NULL);
-    for (i = 0; i < sizeof(seeds) / sizeof(seeds[0]); i++) {
+    if (!db || !db->conn || !exec_sql(db, "SAVEPOINT finance_seed;")) return 0;
+    for (i = 0; i < sizeof(seeds) / sizeof(seeds[0]); ++i) {
         Transaction tx;
         memset(&tx, 0, sizeof(tx));
         make_offset_date(seeds[i].months_ago, seeds[i].day, tx.date);
         tx.type = seeds[i].type;
         tx.category = seeds[i].cat;
-        strncpy(tx.currency, seeds[i].currency, MAX_CURRENCY_LEN - 1);
+        snprintf(tx.currency, sizeof(tx.currency), "%s", seeds[i].currency);
         tx.original_amount = seeds[i].amount;
         tx.amount_twd = convert_to_twd(tx.original_amount, tx.currency, rates);
-        strncpy(tx.note, seeds[i].note, MAX_NOTE_LEN - 1);
-
-        if (db_insert_tx(db, &tx, NULL)) {
-            inserted++;
-        }
+        snprintf(tx.note, sizeof(tx.note), "%s", seeds[i].note);
+        if (!db_insert_tx(db, &tx, NULL)) goto fail;
+        ++inserted;
     }
-    sqlite3_exec(db->conn, "COMMIT;", NULL, NULL, NULL);
-
+    if (!exec_sql(db, "RELEASE finance_seed;")) goto fail;
     return inserted;
+fail:
+    rollback_savepoint(db, "ROLLBACK TO finance_seed;", "RELEASE finance_seed;");
+    return 0;
 }
