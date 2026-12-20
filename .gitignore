@@ -1,0 +1,13 @@
+build/
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.db
+*.db-journal
+config.ini
+.vs/
+out/
+CMakeUserPresets.json
