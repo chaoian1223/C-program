@@ -185,11 +185,11 @@ static void draw_kpi_cards(
 
             SelectObject(hdc, f_sub);
             SetTextColor(hdc, CLR_TEXT_MUTED);
-            if (summary->total_income > 0.0) {
-                double save_rate = (summary->balance / summary->total_income) * 100.0;
+            double save_rate;
+            if (savings_rate(summary, &save_rate)) {
                 swprintf(sub_str, 96, L"儲蓄率：%.1f%%", save_rate);
             } else {
-                swprintf(sub_str, 96, L"收入減去支出");
+                swprintf(sub_str, 96, L"儲蓄率：無法計算");
             }
             DrawTextW(hdc, sub_str, -1, &rs, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         } else {
