@@ -125,6 +125,7 @@ void   calc_expense_categories(const TransactionList *list, CategoryStat out_sta
 void   calc_recent_months(const TransactionList *list, const char *anchor_month, MonthlyStat out_months[RECENT_MONTHS]);
 
 /* ===== 日期驗證與輔助 ===== */
+int  parse_money(const char *text, double *value);
 int  is_valid_date_str(const char *date_str);
 void get_today_date_str(char out[MAX_DATE_LEN]);
 void get_current_month_str(char out[MAX_MONTH_LEN]);
