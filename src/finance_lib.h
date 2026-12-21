@@ -118,6 +118,8 @@ void        fx_rates_init_default(ExchangeRates *rates);
 /* ===== 排序與統計演算法 (遞迴 / 迴圈) ===== */
 void   tx_quicksort_recursive(Transaction *arr, int low, int high, SortField field, int ascending);
 double tx_sum_recursive(const Transaction *arr, int index, int count, TxType target_type);
+/* 成功回傳 1 並寫入百分比。無正收入或無效參數時回傳 0，保留輸出。 */
+int    savings_rate(const FinanceSummary *summary, double *percent);
 void   calc_summary(const TransactionList *list, double budget_limit, FinanceSummary *out);
 void   calc_expense_categories(const TransactionList *list, CategoryStat out_stats[CAT_COUNT], int *out_nonzero_count);
 void   calc_recent_months(const TransactionList *list, const char *anchor_month, MonthlyStat out_months[RECENT_MONTHS]);

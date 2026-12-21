@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <time.h>
 
 #ifdef _WIN32
@@ -213,6 +214,17 @@ double tx_sum_recursive(const Transaction *arr, int index, int count, TxType tar
 /* ============================================================================
  * 統計運算 (for / do-while 迴圈)
  * ============================================================================ */
+int savings_rate(const FinanceSummary *summary, double *percent) {
+    if (!summary || !percent || !isfinite(summary->total_income) ||
+        summary->total_income <= 0.0 || !isfinite(summary->balance)) return 0;
+
+    /* 赤字保留負號。先除再乘，避免大額結餘乘 100 時溢位。 */
+    double rate = summary->balance / summary->total_income * 100.0;
+    if (!isfinite(rate)) return 0;
+    *percent = rate;
+    return 1;
+}
+
 void calc_summary(const TransactionList *list, double budget_limit, FinanceSummary *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
